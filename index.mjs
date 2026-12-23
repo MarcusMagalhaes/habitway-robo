@@ -1,4 +1,4 @@
-// HabitWay — robô do WhatsApp (migração 0047; base: robô do Luminway). Roda no repositório público
+// HabitWay — robô do WhatsApp (migrações 0047 e 0083; base: robô do Luminway). Roda no repositório público
 // MarcusMagalhaes/habitway-robo: ao mudar este arquivo (ou pix.mjs, package.json), copiar para lá. Roda no GitHub Actions quando há trabalho (o Worker
 // pergunta a whatsapp_despertar e dispara o workflow; reserva: horários do workflow) e termina sozinho.
 //   1. Pergunta ao banco o que fazer (whatsapp_robo_trabalho): PAREAR (gera o código para digitar no celular) ou ENVIAR.
@@ -51,10 +51,17 @@ function decifrar(txt) {
   return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'), BufferJSON.reviver)
 }
 
+// a sessão cresce com o uso (milhares de chaves): lê e grava em partes, para caber no tempo do banco (0083)
+const PARTE_LER = 2000, PARTE_GRAVAR = 500
 async function sessaoDoBanco(emp) {
-  const salvas = (await rpc('whatsapp_sessao_ler', { p_empresa: emp })) ?? {}
   const mem = new Map()
-  for (const [chave, valor] of Object.entries(salvas)) { try { mem.set(chave, decifrar(valor)) } catch { log('sessão: chave ilegível descartada') } }
+  let depois = ''
+  for (;;) {
+    const parte = await rpc('whatsapp_sessao_ler_parte', { p_empresa: emp, p_depois: depois, p_limite: PARTE_LER })
+    for (const [chave, valor] of Object.entries(parte?.itens ?? {})) { try { mem.set(chave, decifrar(valor)) } catch { log('sessão: chave ilegível descartada') } }
+    if (!parte?.ultima) break
+    depois = parte.ultima
+  }
   log(`imobiliária ${emp}: sessão com ${mem.size} chave(s)`)
   const creds = mem.get('creds') ?? initAuthCreds()
   const sujas = new Map()
@@ -63,11 +70,14 @@ async function sessaoDoBanco(emp) {
   function gravar() {
     timer = null
     if (!sujas.size) return gravando
-    const itens = Object.fromEntries(sujas); sujas.clear()
-    gravando = gravando.then(() => rpc('whatsapp_sessao_gravar', { p_empresa: emp, p_itens: itens })).catch((e) => {
-      log('sessão: falha ao gravar, tenta de novo', e.message)
-      for (const [k, v] of Object.entries(itens)) if (!sujas.has(k)) sujas.set(k, v)
-    })
+    const todas = [...sujas]; sujas.clear()
+    for (let i = 0; i < todas.length; i += PARTE_GRAVAR) {
+      const itens = Object.fromEntries(todas.slice(i, i + PARTE_GRAVAR))
+      gravando = gravando.then(() => rpc('whatsapp_sessao_gravar', { p_empresa: emp, p_itens: itens })).catch((e) => {
+        log('sessão: falha ao gravar, tenta de novo', e.message)
+        for (const [k, v] of Object.entries(itens)) if (!sujas.has(k)) sujas.set(k, v)
+      })
+    }
     return gravando
   }
   return {
